@@ -108,7 +108,7 @@ final class Forwarder {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var statusLabel: NSTextField!
     var openButton: NSButton!
@@ -140,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           backing: .buffered, defer: false)
         window.title = "Devstia"
         window.center()
+        window.delegate = self
 
         statusLabel = NSTextField(labelWithString: "Starting…")
         statusLabel.frame = NSRect(x: 20, y: 140, width: 420, height: 20)
@@ -169,6 +170,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func quit() { NSApp.terminate(nil) }
+
+    // MARK: graceful shutdown (30s countdown with progress)
+
+    var shuttingDown = false
+    let shutdownSeconds = 30
+
+    // Cmd-Q / Quit menu / "Stop VM & Quit" button all come through here.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if vm?.isRunning == true && !shuttingDown {
+            startShutdown()
+            return .terminateLater
+        }
+        return .terminateNow
+    }
+
+    // Red close button: keep the window up for the countdown.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if vm?.isRunning == true && !shuttingDown {
+            startShutdown()
+            return false
+        }
+        return true
+    }
+
+    func startShutdown() {
+        shuttingDown = true
+        openButton.isEnabled = false
+        progressBar.isHidden = false
+        progressBar.doubleValue = 100
+        status("Shutting down the VM… \(shutdownSeconds)s")
+        DispatchQueue.global(qos: .userInitiated).async { self.shutdownSequence() }
+    }
+
+    func shutdownSequence() {
+        if let ip = guestIP, fm.fileExists(atPath: keyURL().path) {
+            runSSH(ip, "sudo -n systemctl poweroff")
+        }
+
+        var remaining = shutdownSeconds
+        while remaining > 0 && vm?.isRunning == true {
+            let pct = Double(remaining) / Double(shutdownSeconds) * 100
+            DispatchQueue.main.async {
+                self.progressBar.doubleValue = pct
+                self.status("Shutting down the VM… \(remaining)s")
+            }
+            Thread.sleep(forTimeInterval: 1)
+            remaining -= 1
+        }
+
+        // if the VM ended early, show zero for a beat before the window goes away
+        DispatchQueue.main.async {
+            self.progressBar.doubleValue = 0
+            self.status("Shutting down the VM… 0s")
+        }
+        Thread.sleep(forTimeInterval: 1)
+
+        // still alive after 30s: SIGTERM, wait, SIGKILL
+        if let p = vm, p.isRunning {
+            p.terminate()
+            let deadline = Date().addingTimeInterval(8)
+            while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        }
+        vm = nil
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
 
     // MARK: paths
 
@@ -409,6 +476,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: stop (graceful)
 
+    /// Final safety net: by the time this runs, shutdownSequence has normally
+    /// already stopped the VM, so this is a no-op.
     func stopVM() {
         forwarder?.stop()
         forwarder = nil
