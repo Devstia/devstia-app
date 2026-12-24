@@ -12,7 +12,7 @@ PLUGINS=(
   "nodered:v2.2.3"
   "mailcatcher:v3.0.2"
   "vitepress:v2.1.1"
-  "mysql8:v1.1.3"          # before ghost: ghost's install needs it
+  "mysql8:v1.1.4"          # before ghost: ghost's install needs it
   "ghost:v3.0.0"
   "nodebb:v2.1.0"
 )
