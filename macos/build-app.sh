@@ -19,6 +19,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>Devstia</string>
     <key>CFBundleIdentifier</key><string>com.devstia.app</string>
     <key>CFBundleExecutable</key><string>Devstia</string>
+    <key>CFBundleIconFile</key><string>dev_pw.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
@@ -28,6 +29,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+echo "==> icon"
+cp ../images/dev_pw.icns "$APP/Contents/Resources/dev_pw.icns"
 
 echo "==> swiftc"
 swiftc -O main.swift -o "$APP/Contents/MacOS/Devstia"
