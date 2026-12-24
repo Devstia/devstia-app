@@ -138,12 +138,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 190),
                           styleMask: [.titled, .closable, .miniaturizable],
                           backing: .buffered, defer: false)
-        window.title = "Devstia"
+        window.title = "Devstia Personal Web"
         window.center()
         window.delegate = self
 
         statusLabel = NSTextField(labelWithString: "Starting…")
         statusLabel.frame = NSRect(x: 20, y: 140, width: 420, height: 20)
+        statusLabel.alignment = .center
+        statusLabel.lineBreakMode = .byTruncatingTail
 
         progressBar = NSProgressIndicator(frame: NSRect(x: 20, y: 100, width: 420, height: 16))
         progressBar.isIndeterminate = false
@@ -151,12 +153,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         progressBar.maxValue = 100
         progressBar.isHidden = true
 
+        // Two 150pt buttons, 10pt apart, centred in the 460pt content view:
+        // (460 - 310) / 2 = 75.
         openButton = NSButton(title: "Open HestiaCP", target: self, action: #selector(openPanel))
-        openButton.frame = NSRect(x: 20, y: 40, width: 150, height: 32)
+        openButton.frame = NSRect(x: 75, y: 40, width: 150, height: 32)
         openButton.isEnabled = false
 
         let quitButton = NSButton(title: "Stop VM & Quit", target: self, action: #selector(quit))
-        quitButton.frame = NSRect(x: 180, y: 40, width: 150, height: 32)
+        quitButton.frame = NSRect(x: 235, y: 40, width: 150, height: 32)
 
         for v in [statusLabel!, progressBar!, openButton!, quitButton] {
             window.contentView?.addSubview(v)
