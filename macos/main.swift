@@ -1,0 +1,460 @@
+//
+//  main.swift — Devstia launcher (macOS, Apple Silicon only, vfkit backend)
+//
+//  Flow:
+//    launch -> if ~/Library/Application Support/Devstia/disk.img is missing,
+//              decompress Resources/disk.img.gz into it (progress bar) and grow
+//              the sparse file to 1TiB -> boot vfkit -> wait for HestiaCP ->
+//              start the 127.0.0.1 forwarder -> open https://cp.dev.pw:8083
+//    close window / quit -> graceful `sudo systemctl poweroff` over ssh,
+//              wait for vfkit to exit, then SIGTERM/SIGKILL.
+//
+//  Networking: vfkit `nat` (VZ NAT) gives the guest outbound internet and a
+//  host-reachable 192.168.64.x address (read from /var/db/dhcpd_leases).
+//  VZ has no port forwarding, so Forwarder binds 127.0.0.1:80/443/8083/8022
+//  and relays bytes to the guest. cp.dev.pw and *.dev.pw are public DNS
+//  records pointing at 127.0.0.1, so no local resolver is needed.
+//
+//  Build: ./build-all.sh (build-app.sh compiles this, build-vm.sh embeds the
+//  disk image and re-signs).
+//
+
+import AppKit
+import Foundation
+import Network
+import Darwin
+
+let kMAC = "52:54:00:12:34:56"
+let kReadyTimeout: TimeInterval = 300
+let kPanelHost = "cp.dev.pw"
+let kPanelPort: UInt16 = 8083
+let kDiskSparseBytes: Int64 = Int64(1) << 40      // 1 TiB virtual disk
+
+// host loopback port -> guest port
+let kForwards: [(UInt16, UInt16)] = [(80, 80), (443, 443), (8083, 8083), (8022, 22)]
+
+// MARK: - Forwarder
+
+/// Relays 127.0.0.1:<port> to <guestIP>:<port>.
+final class Forwarder {
+    private var listeners: [NWListener] = []
+    private let queue = DispatchQueue(label: "devstia.forwarder", attributes: .concurrent)
+    private let guestIP: String
+
+    init(guestIP: String) { self.guestIP = guestIP }
+
+    func start() {
+        for (hostPort, guestPort) in kForwards {
+            guard let local = NWEndpoint.Port(rawValue: hostPort),
+                  let remote = NWEndpoint.Port(rawValue: guestPort) else { continue }
+
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: local)
+
+            do {
+                let l = try NWListener(using: params)
+                l.newConnectionHandler = { [weak self] inbound in
+                    guard let self = self else { return }
+                    self.accept(inbound,
+                                to: NWEndpoint.hostPort(host: NWEndpoint.Host(self.guestIP), port: remote))
+                }
+                l.stateUpdateHandler = { state in
+                    if case .failed(let err) = state {
+                        NSLog("forwarder \(hostPort) failed: \(err)")
+                    }
+                }
+                l.start(queue: queue)
+                listeners.append(l)
+            } catch {
+                NSLog("forwarder \(hostPort) could not start: \(error)")
+            }
+        }
+    }
+
+    func stop() {
+        listeners.forEach { $0.cancel() }
+        listeners.removeAll()
+    }
+
+    private func accept(_ inbound: NWConnection, to dest: NWEndpoint) {
+        let outbound = NWConnection(to: dest, using: .tcp)
+        inbound.start(queue: queue)
+        outbound.start(queue: queue)
+        pump(inbound, outbound)
+        pump(outbound, inbound)
+    }
+
+    /// Copy bytes one way until the source is done, then half-close the destination.
+    private func pump(_ src: NWConnection, _ dst: NWConnection) {
+        src.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+            if let data = data, !data.isEmpty {
+                dst.send(content: data, completion: .contentProcessed { sendErr in
+                    if sendErr == nil && !isComplete {
+                        self.pump(src, dst)
+                    } else if isComplete {
+                        dst.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                                 completion: .contentProcessed { _ in dst.cancel() })
+                    }
+                })
+            } else if isComplete || error != nil {
+                dst.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                         completion: .contentProcessed { _ in dst.cancel() })
+            } else {
+                self.pump(src, dst)
+            }
+        }
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    var statusLabel: NSTextField!
+    var openButton: NSButton!
+    var progressBar: NSProgressIndicator!
+    var vm: Process?
+    var forwarder: Forwarder?
+    var panelURL: URL?
+    var guestIP: String?
+
+    let fm = FileManager.default
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        NSApp.setActivationPolicy(.regular)          // stays in the Dock
+        buildWindow()
+        installKey()
+        prepareAndBoot()
+    }
+
+    // closing the window quits the app -> applicationWillTerminate -> stopVM()
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ note: Notification) { stopVM() }
+
+    // MARK: window
+
+    func buildWindow() {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 190),
+                          styleMask: [.titled, .closable, .miniaturizable],
+                          backing: .buffered, defer: false)
+        window.title = "Devstia"
+        window.center()
+
+        statusLabel = NSTextField(labelWithString: "Starting…")
+        statusLabel.frame = NSRect(x: 20, y: 140, width: 420, height: 20)
+
+        progressBar = NSProgressIndicator(frame: NSRect(x: 20, y: 100, width: 420, height: 16))
+        progressBar.isIndeterminate = false
+        progressBar.minValue = 0
+        progressBar.maxValue = 100
+        progressBar.isHidden = true
+
+        openButton = NSButton(title: "Open HestiaCP", target: self, action: #selector(openPanel))
+        openButton.frame = NSRect(x: 20, y: 40, width: 150, height: 32)
+        openButton.isEnabled = false
+
+        let quitButton = NSButton(title: "Stop VM & Quit", target: self, action: #selector(quit))
+        quitButton.frame = NSRect(x: 180, y: 40, width: 150, height: 32)
+
+        for v in [statusLabel!, progressBar!, openButton!, quitButton] {
+            window.contentView?.addSubview(v)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func openPanel() {
+        if let u = panelURL { NSWorkspace.shared.open(u) }
+    }
+
+    @objc func quit() { NSApp.terminate(nil) }
+
+    // MARK: paths
+
+    func res(_ name: String) -> URL {
+        Bundle.main.resourceURL!.appendingPathComponent(name)
+    }
+
+    func supportDir() -> URL {
+        let d = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Devstia", isDirectory: true)
+        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    func diskURL() -> URL { supportDir().appendingPathComponent("disk.img") }
+    func keyURL() -> URL { supportDir().appendingPathComponent("devstia_key") }
+
+    /// Copy the bundled deploy key next to the disk so `ssh -i` can use it.
+    func installKey() {
+        let src = res("devstia_key")
+        let dst = keyURL()
+        if fm.fileExists(atPath: src.path) {
+            try? fm.removeItem(at: dst)
+            try? fm.copyItem(at: src, to: dst)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dst.path)
+        }
+    }
+
+    // MARK: first run (decompress embedded disk)
+
+    func prepareAndBoot() {
+        let disk = diskURL()
+        if fm.fileExists(atPath: disk.path) {
+            boot()
+            return
+        }
+
+        let gz = res("disk.img.gz")
+        guard fm.fileExists(atPath: gz.path) else {
+            status("disk.img.gz missing from the app bundle")
+            return
+        }
+        let sizeText = (try? String(contentsOf: res("disk.img.size"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let total = Int64(sizeText) ?? 0
+
+        status("Preparing VM disk (first run)…")
+        showProgress(0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try self.decompress(gz, to: disk, total: total)
+            } catch {
+                DispatchQueue.main.async {
+                    self.hideProgress()
+                    self.status("Could not prepare disk: \(error.localizedDescription)")
+                }
+                return
+            }
+            // grow the sparse file to a 1TiB virtual disk; the guest grows the
+            // partition/filesystem with devstia-growroot.service on boot
+            let fd = Darwin.open(disk.path, O_WRONLY)
+            if fd >= 0 {
+                _ = ftruncate(fd, kDiskSparseBytes)
+                Darwin.close(fd)
+            }
+            DispatchQueue.main.async {
+                self.hideProgress()
+                self.boot()
+            }
+        }
+    }
+
+    /// Stream `gzip -dc` into the destination file, reporting progress.
+    func decompress(_ src: URL, to dst: URL, total: Int64) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
+        p.arguments = ["-dc", src.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+
+        fm.createFile(atPath: dst.path, contents: nil)
+        let out = try FileHandle(forWritingTo: dst)
+        defer { try? out.close() }
+
+        try p.run()
+        let h = pipe.fileHandleForReading
+        var written: Int64 = 0
+        while true {
+            let data = h.availableData
+            if data.isEmpty { break }
+            try out.write(contentsOf: data)
+            written += Int64(data.count)
+            let pct = total > 0 ? min(100.0, Double(written) / Double(total) * 100.0) : 0.0
+            DispatchQueue.main.async { self.progressBar.doubleValue = pct }
+        }
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            throw NSError(domain: "devstia", code: Int(p.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "gzip failed (\(p.terminationStatus))"])
+        }
+    }
+
+    func showProgress(_ pct: Double) {
+        progressBar.doubleValue = pct
+        progressBar.isHidden = false
+    }
+
+    func hideProgress() {
+        progressBar.isHidden = true
+    }
+
+    // MARK: boot
+
+    func boot() {
+        let vfkit = res("vfkit")
+        let disk  = diskURL()
+        let vars  = supportDir().appendingPathComponent("efivars.fd")
+        let log   = supportDir().appendingPathComponent("console.log")
+
+        guard fm.isExecutableFile(atPath: vfkit.path) else {
+            status("vfkit missing from the app bundle")
+            return
+        }
+
+        let hostMB = Int(ProcessInfo.processInfo.physicalMemory / 1_048_576)
+        let memMB  = min(8192, max(2048, hostMB / 2))
+        let cpus   = 4
+
+        let args = [
+            "--cpus", "\(cpus)",
+            "--memory", "\(memMB)",
+            "--bootloader", "efi,variable-store=\(vars.path),create",
+            "--device", "virtio-blk,path=\(disk.path)",
+            "--device", "virtio-net,nat,mac=\(kMAC)",
+            "--device", "virtio-rng",
+            "--device", "virtio-serial,logFilePath=\(log.path)"
+        ]
+
+        let p = Process()
+        p.executableURL = vfkit
+        p.arguments = args
+        p.terminationHandler = { proc in
+            DispatchQueue.main.async {
+                if self.vm === proc {
+                    self.status("VM exited (\(proc.terminationStatus))")
+                    self.vm = nil
+                }
+            }
+        }
+        do {
+            try p.run()
+            vm = p
+            status("Booting Debian… (\(cpus) vCPU, \(memMB) MB)")
+            waitUntilReady()
+        } catch {
+            status("Could not start vfkit: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: readiness
+
+    func waitUntilReady() {
+        let deadline = Date().addingTimeInterval(kReadyTimeout)
+        DispatchQueue.global(qos: .userInitiated).async {
+            while Date() < deadline {
+                for ip in self.candidateIPs() {
+                    if self.tcpUp(ip, kPanelPort) {
+                        DispatchQueue.main.async { self.ready(ip) }
+                        return
+                    }
+                }
+                Thread.sleep(forTimeInterval: 1)
+            }
+            DispatchQueue.main.async { self.status("VM did not come up in time — see console.log") }
+        }
+    }
+
+    func ready(_ ip: String) {
+        guestIP = ip
+        forwarder?.stop()
+        forwarder = Forwarder(guestIP: ip)
+        forwarder?.start()
+        panelURL = URL(string: "https://\(kPanelHost):\(kPanelPort)/")
+        status("Running at https://\(kPanelHost):\(kPanelPort)/")
+        openButton.isEnabled = true
+        NSWorkspace.shared.open(panelURL!)
+    }
+
+    /// VZ NAT leases; prefer blocks whose hw_address carries our MAC, then any
+    /// other leased address (the live entry can record a client-id instead).
+    func candidateIPs() -> [String] {
+        guard let text = try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8)
+        else { return [] }
+        var leased: [(ip: String, hw: String)] = []
+        var ip = "", hw = ""
+        for line in text.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("{") { ip = ""; hw = "" }
+            else if t.hasPrefix("ip_address=") { ip = String(t.dropFirst("ip_address=".count)) }
+            else if t.hasPrefix("hw_address=") { hw = String(t.dropFirst("hw_address=".count)).lowercased() }
+            else if t.hasPrefix("}") { if !ip.isEmpty { leased.append((ip, hw)) } }
+        }
+        var out: [String] = []
+        for e in leased where e.hw.contains("52:54:0:12:34:56") {
+            if !out.contains(e.ip) { out.append(e.ip) }
+        }
+        for e in leased where !out.contains(e.ip) { out.append(e.ip) }
+        return out
+    }
+
+    func tcpUp(_ host: String, _ port: UInt16) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return false }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return true }
+        if errno != EINPROGRESS { return false }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        if poll(&pfd, 1, 1000) <= 0 { return false }
+        var err: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
+        return err == 0
+    }
+
+    // MARK: stop (graceful)
+
+    func stopVM() {
+        forwarder?.stop()
+        forwarder = nil
+        guard let p = vm, p.isRunning else { return }
+
+        if let ip = guestIP, fm.fileExists(atPath: keyURL().path) {
+            status("Shutting down the VM…")
+            runSSH(ip, "sudo -n systemctl poweroff")
+            let deadline = Date().addingTimeInterval(30)
+            while p.isRunning && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
+        }
+        if p.isRunning { p.terminate() }
+        let deadline = Date().addingTimeInterval(8)
+        while p.isRunning && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        vm = nil
+    }
+
+    /// Run a command in the guest as debian, key auth, no prompts.
+    func runSSH(_ ip: String, _ command: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        p.arguments = [
+            "-i", keyURL().path,
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=3",
+            "-o", "LogLevel=ERROR",
+            "debian@\(ip)", command
+        ]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+    }
+
+    func status(_ s: String) {
+        statusLabel.stringValue = s
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

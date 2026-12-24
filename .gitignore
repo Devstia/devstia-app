@@ -1,8 +1,17 @@
+# macOS
 .DS_Store
-build
-temp
-node_modules
-out
-notaryEnv
 
+# build artifacts
+macos/build/
+macos/Devstia.app/
+macos/vfkit
+macos/vfkit.entitlements
+macos/work/
 
+# runtime/provisioning scratch
+macos/provision.log
+macos/ip.txt
+macos/*.log
+macos/*.img
+macos/*.img.gz
+macos/*.raw

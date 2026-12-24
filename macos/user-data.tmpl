@@ -1,0 +1,53 @@
+#cloud-config
+hostname: cp
+fqdn: cp.dev.pw
+prefer_fqdn_over_hostname: true
+manage_etc_hosts: true
+
+locale: en_US.UTF-8
+keyboard:
+  layout: us
+timezone: America/Los_Angeles
+
+disable_root: true
+ssh_pwauth: false
+
+users:
+  - name: debian
+    gecos: debian
+    shell: /bin/bash
+    groups: [sudo, users]
+    lock_passwd: false
+    plain_text_passwd: debian
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - __SSH_PUBKEY__
+chpasswd:
+  expire: false
+
+apt:
+  primary:
+    - arches: [default]
+      uri: http://deb.debian.org/debian
+  security:
+    - arches: [default]
+      uri: http://deb.debian.org/debian-security
+  conf: |
+    Acquire::http::Proxy "";
+
+growpart:
+  mode: auto
+  devices: [/dev/vda]
+resize_rootfs: true
+
+package_update: true
+packages:
+  - sudo
+  - openssh-server
+  - cloud-guest-utils
+  - curl
+  - ca-certificates
+
+runcmd:
+  - rm -f /etc/popularity-contest.conf || true
+  - systemctl disable --now popularity-contest.service 2>/dev/null || true
