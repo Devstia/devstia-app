@@ -10,9 +10,9 @@ PLUGINS=(
   "nodeapp:v2.1.2"
   "vscode:v2.0.0"
   "nodered:v2.2.3"
-  "mailcatcher:v3.0.1"
+  "mailcatcher:v3.0.2"
   "vitepress:v2.1.1"
-  "mysql8:v1.0.0"          # before ghost: ghost's install needs it
+  "mysql8:v1.1.0"          # before ghost: ghost's install needs it
   "ghost:v3.0.0"
   "nodebb:v2.1.0"
 )
