@@ -141,12 +141,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenu = NSMenu()
         appItem.submenu = appMenu
 
-        let about = NSMenuItem(title: "About Devstia Personal Web",
+        let about = NSMenuItem(title: "About",
                                action: #selector(showAbout), keyEquivalent: "")
         about.target = self
         appMenu.addItem(about)
         appMenu.addItem(.separator())
-        appMenu.addItem(NSMenuItem(title: "Quit Devstia Personal Web",
+        appMenu.addItem(NSMenuItem(title: "Quit",
                                    action: #selector(NSApplication.terminate(_:)),
                                    keyEquivalent: "q"))
 
