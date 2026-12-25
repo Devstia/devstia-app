@@ -203,6 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Cmd-Q / Quit menu / "Stop VM & Quit" button all come through here.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if vm?.isRunning == true && !shuttingDown {
+            // Make sure the shutdown countdown is visible (window may be hidden).
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
             startShutdown()
             return .terminateLater
         }
