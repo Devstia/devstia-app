@@ -7,7 +7,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 PLUGINS=(
-  "dev-pw:v2.0.0:Devstia/hcpp-dev-pw"   # first: wildcard cert for panel + new sites
+  "dev-pw:v2.1.0:Devstia/hcpp-dev-pw"   # first: wildcard cert for panel + new sites
   "nodeapp:v2.1.2"
   "vscode:v2.0.0"
   "nodered:v2.2.3"
