@@ -119,14 +119,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var guestIP: String?
     var bootTimer: Timer?
     var bootStart: Date?
+    var aboutWindow: NSWindow?
 
     let fm = FileManager.default
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.regular)          // stays in the Dock
+        setupMenu()
         buildWindow()
         installKey()
         prepareAndBoot()
+    }
+
+    // MARK: menu
+
+    /// Devstia menu: About <name>, separator, Quit <name>.
+    func setupMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        appItem.submenu = appMenu
+
+        let about = NSMenuItem(title: "About Devstia Personal Web",
+                               action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        appMenu.addItem(about)
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit Devstia Personal Web",
+                                   action: #selector(NSApplication.terminate(_:)),
+                                   keyEquivalent: "q"))
+
+        NSApp.mainMenu = main
+    }
+
+    /// Small title-less About window: icon, bold name, version, copyright.
+    @objc func showAbout() {
+        if aboutWindow == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 210),
+                             styleMask: [.titled, .closable],
+                             backing: .buffered, defer: false)
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            w.isMovableByWindowBackground = true
+            w.isReleasedWhenClosed = false
+
+            let icon = NSImageView(frame: NSRect(x: 118, y: 122, width: 64, height: 64))
+            if let u = Bundle.main.url(forResource: "dev_pw", withExtension: "icns") {
+                icon.image = NSImage(contentsOf: u)
+            }
+            if icon.image == nil { icon.image = NSApp.applicationIconImage }
+            icon.imageScaling = .scaleProportionallyUpOrDown
+
+            let name = NSTextField(labelWithString: "Devstia Personal Web")
+            name.font = NSFont.boldSystemFont(ofSize: 15)
+            name.alignment = .center
+            name.frame = NSRect(x: 16, y: 92, width: 268, height: 22)
+
+            let version = NSTextField(labelWithString: "Version 2.0.0")
+            version.font = NSFont.systemFont(ofSize: 12)
+            version.alignment = .center
+            version.frame = NSRect(x: 16, y: 70, width: 268, height: 18)
+
+            let copyright = NSTextField(wrappingLabelWithString:
+                "Copyright © 2026 Virtuosoft - All rights reserved.")
+            copyright.font = NSFont.systemFont(ofSize: 11)
+            copyright.alignment = .center
+            copyright.frame = NSRect(x: 16, y: 34, width: 268, height: 32)
+
+            for v in [icon, name, version, copyright] {
+                w.contentView?.addSubview(v)
+            }
+            w.center()
+            aboutWindow = w
+        }
+        aboutWindow?.center()
+        aboutWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     // Closing the window only hides it; the VM keeps running in the Dock.
