@@ -7,6 +7,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 PLUGINS=(
+  "dev-pw:v2.0.0:Devstia/hcpp-dev-pw"   # first: wildcard cert for panel + new sites
   "nodeapp:v2.1.2"
   "vscode:v2.0.0"
   "nodered:v2.2.3"
@@ -18,14 +19,18 @@ PLUGINS=(
 )
 
 for entry in "${PLUGINS[@]}"; do
+  # NAME:TAG or NAME:TAG:OWNER/REPO (default virtuosoft-dev/hcpp-NAME)
   name="${entry%%:*}"
-  tag="${entry##*:}"
+  rest="${entry#*:}"
+  tag="${rest%%:*}"
+  repo="${rest#*:}"
+  [ "$repo" = "$rest" ] && repo="virtuosoft-dev/hcpp-$name"
   echo "--- plugin: $name $tag"
 
   cd /usr/local/hestia/plugins
   if [ ! -d "$name/.git" ]; then
     git clone --depth 1 --branch "$tag" \
-      "https://github.com/virtuosoft-dev/hcpp-$name.git" "./$name"
+      "https://github.com/$repo.git" "./$name"
   fi
 
   cd "$name"
