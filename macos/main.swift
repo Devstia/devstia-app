@@ -129,8 +129,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         prepareAndBoot()
     }
 
-    // closing the window quits the app -> applicationWillTerminate -> stopVM()
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // Closing the window only hides it; the VM keeps running in the Dock.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    // Clicking the Dock icon brings the hidden window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
 
     func applicationWillTerminate(_ note: Notification) { stopVM() }
 
@@ -200,13 +209,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return .terminateNow
     }
 
-    // Red close button: keep the window up for the countdown.
+    // Red close button: hide the window (app stays in the Dock, VM keeps
+    // running). Quitting still goes through applicationShouldTerminate.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if vm?.isRunning == true && !shuttingDown {
-            startShutdown()
-            return false
-        }
-        return true
+        window.orderOut(nil)
+        return false
     }
 
     func startShutdown() {
