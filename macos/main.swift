@@ -544,9 +544,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         forwarder = Forwarder(guestIP: ip)
         forwarder?.start()
         panelURL = URL(string: "https://\(kPanelHost):\(kPanelPort)/")
-        status("Running at https://\(kPanelHost):\(kPanelPort)/")
-        openButton.isEnabled = true
-        NSWorkspace.shared.open(panelURL!)
+        status("Securing *.dev.pw…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.ensureLocalTrust(ip)
+            DispatchQueue.main.async {
+                self.status("Running at https://\(kPanelHost):\(kPanelPort)/")
+                self.openButton.isEnabled = true
+                NSWorkspace.shared.open(self.panelURL!)
+            }
+        }
+    }
+
+    // MARK: *.dev.pw certificate trust
+
+    /// Ask the guest to renew its leaf if near expiry, pull the CA, trust it
+    /// in the System keychain if it isn't already (one admin prompt, only the
+    /// first time), and tell Firefox to use the macOS enterprise roots.
+    func ensureLocalTrust(_ ip: String) {
+        _ = sshCapture(ip, "sudo -n devpw-cert renew >/dev/null 2>&1 || true")
+        let ca = sshCapture(ip, "sudo -n cat /etc/hcpp-devpw/ca.crt")
+        guard ca.0 == 0, ca.1.contains("BEGIN CERTIFICATE") else { return }
+        let caURL = supportDir().appendingPathComponent("devpw-ca.crt")
+        try? ca.1.write(to: caURL, atomically: true, encoding: .utf8)
+        if !caIsTrusted(caURL) {
+            installTrust(caURL)
+        }
+        installFirefoxEnterpriseRoots()
+    }
+
+    /// Compare the CA's SHA-1 fingerprint with the Devstia certs already in the
+    /// System keychain. An admin-installed root there carries our trust setting,
+    /// so a matching fingerprint means no prompt is needed.
+    func caIsTrusted(_ caURL: URL) -> Bool {
+        guard let fp = caFingerprint(caURL) else { return false }
+        let r = runCapture("/usr/bin/security", [
+            "find-certificate", "-a", "-Z", "-c", "Devstia Local CA",
+            "/Library/Keychains/System.keychain"])
+        return r.0 == 0 && r.1.uppercased().replacingOccurrences(of: ":", with: "").contains(fp)
+    }
+
+    func caFingerprint(_ caURL: URL) -> String? {
+        let r = runCapture("/usr/bin/openssl", [
+            "x509", "-in", caURL.path, "-noout", "-fingerprint", "-sha1"])
+        guard r.0 == 0, let eq = r.1.firstIndex(of: "=") else { return nil }
+        return String(r.1[r.1.index(after: eq)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased().replacingOccurrences(of: ":", with: "")
+    }
+
+    /// One-time admin prompt via osascript; adds the CA as a trusted root.
+    func installTrust(_ caURL: URL) {
+        let shell = "/usr/bin/security add-trusted-cert -d -r trustRoot " +
+            "-k /Library/Keychains/System.keychain '\(caURL.path)'"
+        let escaped = shell
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        _ = runCapture("/usr/bin/osascript", [
+            "-e", "do shell script \"\(escaped)\" with administrator privileges"])
+    }
+
+    /// Firefox ignores the macOS keychain unless enterprise roots are enabled;
+    /// write the pref into every existing profile's user.js.
+    func installFirefoxEnterpriseRoots() {
+        let base = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Firefox/Profiles")
+        guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { return }
+        for d in dirs {
+            let hasProfile = fm.fileExists(atPath: d.appendingPathComponent("prefs.js").path)
+                || fm.fileExists(atPath: d.appendingPathComponent("times.json").path)
+            guard hasProfile else { continue }
+            let userjs = d.appendingPathComponent("user.js")
+            let existing = (try? String(contentsOf: userjs, encoding: .utf8)) ?? ""
+            if existing.contains("security.enterprise_roots.enabled") { continue }
+            let sep = (existing.isEmpty || existing.hasSuffix("\n")) ? "" : "\n"
+            let line = "user_pref(\"security.enterprise_roots.enabled\", true);\n"
+            try? (existing + sep + line).write(to: userjs, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func sshCapture(_ ip: String, _ command: String) -> (Int32, String) {
+        return runCapture("/usr/bin/ssh", [
+            "-i", keyURL().path,
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=5",
+            "-o", "LogLevel=ERROR",
+            "debian@\(ip)", command
+        ])
+    }
+
+    func runCapture(_ path: String, _ args: [String]) -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return (-1, "") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
     /// VZ NAT leases; prefer blocks whose hw_address carries our MAC, then any
