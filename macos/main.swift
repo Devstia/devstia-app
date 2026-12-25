@@ -138,27 +138,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 190),
                           styleMask: [.titled, .closable, .miniaturizable],
                           backing: .buffered, defer: false)
-        window.title = "Devstia"
+        window.title = "Devstia Personal Web"
         window.center()
         window.delegate = self
 
-        statusLabel = NSTextField(labelWithString: "Starting…")
-        statusLabel.frame = NSRect(x: 20, y: 140, width: 420, height: 20)
+        // Layout (460x190 content view), all centred horizontally:
+        //   icon 64x64 at y=112, status label y=84, progress y=60, buttons y=20.
+        let iconView = NSImageView(frame: NSRect(x: 198, y: 112, width: 64, height: 64))
+        if let iconURL = Bundle.main.url(forResource: "dev_pw", withExtension: "icns") {
+            iconView.image = NSImage(contentsOf: iconURL)
+        }
+        if iconView.image == nil { iconView.image = NSApp.applicationIconImage }
+        iconView.imageScaling = .scaleProportionallyUpOrDown
 
-        progressBar = NSProgressIndicator(frame: NSRect(x: 20, y: 100, width: 420, height: 16))
+        statusLabel = NSTextField(labelWithString: "Starting…")
+        statusLabel.frame = NSRect(x: 20, y: 84, width: 420, height: 20)
+        statusLabel.alignment = .center
+        statusLabel.lineBreakMode = .byTruncatingTail
+
+        progressBar = NSProgressIndicator(frame: NSRect(x: 20, y: 60, width: 420, height: 16))
         progressBar.isIndeterminate = false
         progressBar.minValue = 0
         progressBar.maxValue = 100
         progressBar.isHidden = true
 
+        // Two 150pt buttons, 10pt apart, centred in the 460pt content view:
+        // (460 - 310) / 2 = 75.
         openButton = NSButton(title: "Open HestiaCP", target: self, action: #selector(openPanel))
-        openButton.frame = NSRect(x: 20, y: 40, width: 150, height: 32)
+        openButton.frame = NSRect(x: 75, y: 20, width: 150, height: 32)
         openButton.isEnabled = false
 
         let quitButton = NSButton(title: "Stop VM & Quit", target: self, action: #selector(quit))
-        quitButton.frame = NSRect(x: 180, y: 40, width: 150, height: 32)
+        quitButton.frame = NSRect(x: 235, y: 20, width: 150, height: 32)
 
-        for v in [statusLabel!, progressBar!, openButton!, quitButton] {
+        for v in [iconView, statusLabel!, progressBar!, openButton!, quitButton] {
             window.contentView?.addSubview(v)
         }
         window.makeKeyAndOrderFront(nil)
@@ -390,7 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         do {
             try p.run()
             vm = p
-            status("Booting Debian… (\(cpus) vCPU, \(memMB) MB)")
+            status("Booting VM…")
             waitUntilReady()
         } catch {
             status("Could not start vfkit: \(error.localizedDescription)")
