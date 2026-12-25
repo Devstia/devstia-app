@@ -146,11 +146,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         about.target = self
         appMenu.addItem(about)
         appMenu.addItem(.separator())
+        let addTrust = NSMenuItem(title: "Add certificate trust",
+                                  action: #selector(menuAddTrust), keyEquivalent: "")
+        addTrust.target = self
+        appMenu.addItem(addTrust)
+        let removeTrust = NSMenuItem(title: "Remove certificate trust",
+                                     action: #selector(menuRemoveTrust), keyEquivalent: "")
+        removeTrust.target = self
+        appMenu.addItem(removeTrust)
+        appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "Quit",
                                    action: #selector(NSApplication.terminate(_:)),
                                    keyEquivalent: "q"))
 
         NSApp.mainMenu = main
+    }
+
+    // MARK: certificate trust menu
+
+    /// Re-install the guest's Devstia Local CA: drop any existing copy, fetch
+    /// the current CA from the guest if it is running, then trust it again.
+    @objc func menuAddTrust() {
+        status("Adding certificate trust…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let caURL = self.trustCAPath()
+            if let ip = self.guestIP {
+                let ca = self.sshCapture(ip, "sudo -n cat /etc/hcpp-devpw/ca.crt")
+                if ca.0 == 0, ca.1.contains("BEGIN CERTIFICATE") {
+                    try? ca.1.write(to: caURL, atomically: true, encoding: .utf8)
+                }
+            }
+            self.removeTrustInternal()
+            let haveCA = ((try? String(contentsOf: caURL, encoding: .utf8)) ?? "").contains("BEGIN CERTIFICATE")
+            if haveCA {
+                self.installTrust(caURL)
+                self.installFirefoxEnterpriseRoots()
+                let ok = self.caIsTrusted(caURL)
+                DispatchQueue.main.async {
+                    self.status(ok ? "Certificate trust added" : "Could not add certificate trust")
+                    self.alert(ok ? "The Devstia wildcard certificate is trusted."
+                                  : "Could not add the Devstia certificate trust.")
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.status("No certificate available — start the VM first")
+                    self.alert("No dev-pw certificate found. Start the VM so the guest can issue it, then try again.")
+                }
+            }
+        }
+    }
+
+    /// Remove the CA from the System keychain and stop Firefox using the
+    /// macOS enterprise roots.
+    @objc func menuRemoveTrust() {
+        status("Removing certificate trust…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.removeTrustInternal()
+            self.removeFirefoxEnterpriseRoots()
+            DispatchQueue.main.async {
+                self.status("Certificate trust removed")
+                self.alert("The Devstia certificate trust was removed from the System keychain.")
+            }
+        }
+    }
+
+    /// Ask for admin (one osascript prompt) and delete "Devstia Local CA"
+    /// from the System keychain. Silent when it is not there.
+    func removeTrustInternal() {
+        let shell = "/usr/bin/security delete-certificate -c 'Devstia Local CA' " +
+            "/Library/Keychains/System.keychain >/dev/null 2>&1 || true"
+        _ = runCapture("/usr/bin/osascript", [
+            "-e", "do shell script \"\(shell)\" with administrator privileges"])
+    }
+
+    func removeFirefoxEnterpriseRoots() {
+        let base = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Firefox/Profiles")
+        guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { return }
+        for d in dirs {
+            let userjs = d.appendingPathComponent("user.js")
+            guard let existing = try? String(contentsOf: userjs, encoding: .utf8) else { continue }
+            let kept = existing.components(separatedBy: .newlines)
+                .filter { !$0.contains("security.enterprise_roots.enabled") }
+            try? (kept.joined(separator: "\n") + "\n").write(to: userjs, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func trustCAPath() -> URL {
+        supportDir().appendingPathComponent("devpw-ca.crt")
+    }
+
+    func alert(_ text: String) {
+        let a = NSAlert()
+        a.messageText = "Devstia Personal Web"
+        a.informativeText = text
+        a.addButton(withTitle: "OK")
+        a.runModal()
     }
 
     /// Small title-less About window: icon, bold name, version, copyright.
