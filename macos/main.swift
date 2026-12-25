@@ -117,6 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var forwarder: Forwarder?
     var panelURL: URL?
     var guestIP: String?
+    var bootTimer: Timer?
+    var bootStart: Date?
 
     let fm = FileManager.default
 
@@ -209,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func startShutdown() {
         shuttingDown = true
+        bootTimer?.invalidate(); bootTimer = nil
         openButton.isEnabled = false
         progressBar.isHidden = false
         progressBar.doubleValue = 100
@@ -395,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.terminationHandler = { proc in
             DispatchQueue.main.async {
                 if self.vm === proc {
+                    self.bootTimer?.invalidate(); self.bootTimer = nil
                     self.status("VM exited (\(proc.terminationStatus))")
                     self.vm = nil
                 }
@@ -404,6 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             try p.run()
             vm = p
             status("Booting VM…")
+            startBootProgress()
             waitUntilReady()
         } catch {
             status("Could not start vfkit: \(error.localizedDescription)")
@@ -412,19 +417,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: readiness
 
+    /// Boot progress: 0 -> 100% over 30s while waiting for the panel port.
+    func startBootProgress() {
+        bootStart = Date()
+        showProgress(0)
+        bootTimer?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self = self, let s = self.bootStart else { return }
+            let pct = min(100.0, Date().timeIntervalSince(s) / 30.0 * 100.0)
+            self.progressBar.doubleValue = pct
+        }
+        RunLoop.main.add(t, forMode: .common)
+        bootTimer = t
+    }
+
+    /// Guest is ready: jump the bar to 100%, hold 1s, then open the browser.
+    func finishBootProgress(_ ip: String) {
+        bootTimer?.invalidate(); bootTimer = nil
+        progressBar.doubleValue = 100
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            self.ready(ip)
+        }
+    }
+
     func waitUntilReady() {
         let deadline = Date().addingTimeInterval(kReadyTimeout)
         DispatchQueue.global(qos: .userInitiated).async {
             while Date() < deadline {
                 for ip in self.candidateIPs() {
                     if self.tcpUp(ip, kPanelPort) {
-                        DispatchQueue.main.async { self.ready(ip) }
+                        DispatchQueue.main.async { self.finishBootProgress(ip) }
                         return
                     }
                 }
                 Thread.sleep(forTimeInterval: 1)
             }
-            DispatchQueue.main.async { self.status("VM did not come up in time — see console.log") }
+            DispatchQueue.main.async {
+                self.bootTimer?.invalidate(); self.bootTimer = nil
+                self.status("VM did not come up in time — see console.log")
+            }
         }
     }
 
